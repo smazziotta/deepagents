@@ -702,6 +702,7 @@ class TestFilesystemMiddleware:
                 f"/file{i}.txt",
                 {
                     "content": [f"content {i}"],
+                    "encoding": "utf-8",
                     "created_at": "2021-01-01",
                     "modified_at": "2021-01-01",
                 },
@@ -722,6 +723,7 @@ class TestFilesystemMiddleware:
                 f"/file{i}.txt",
                 {
                     "content": [f"content {i}"],
+                    "encoding": "utf-8",
                     "created_at": "2021-01-01",
                     "modified_at": "2021-01-01",
                 },
@@ -741,6 +743,7 @@ class TestFilesystemMiddleware:
                 f"/file{i}.txt",
                 {
                     "content": [f"content {i}"],
+                    "encoding": "utf-8",
                     "created_at": "2021-01-01",
                     "modified_at": "2021-01-01",
                 },
@@ -760,6 +763,7 @@ class TestFilesystemMiddleware:
                 f"/file{i}.txt",
                 {
                     "content": [f"content {i}"],
+                    "encoding": "utf-8",
                     "created_at": "2021-01-01",
                     "modified_at": "2021-01-01",
                     "type": "test" if i % 2 == 0 else "other",
@@ -783,6 +787,7 @@ class TestFilesystemMiddleware:
                 f"/file{i}.txt",
                 {
                     "content": [f"content {i}"],
+                    "encoding": "utf-8",
                     "created_at": "2021-01-01",
                     "modified_at": "2021-01-01",
                 },
@@ -795,20 +800,19 @@ class TestFilesystemMiddleware:
         assert keys == {f"/file{i}.txt" for i in range(55)}
 
     def test_create_file_data_preserves_long_lines(self):
-        """Test that create_file_data stores long lines as-is without splitting."""
+        """Test that create_file_data stores content as a single string."""
         long_line = "a" * 3500
         short_line = "short line"
         content = f"{short_line}\n{long_line}"
 
         file_data = create_file_data(content)
 
-        assert len(file_data["content"]) == 2
-        assert file_data["content"][0] == short_line
-        assert file_data["content"][1] == long_line
-        assert len(file_data["content"][1]) == 3500
+        assert isinstance(file_data["content"], str)
+        assert file_data["content"] == content
+        assert file_data["encoding"] == "utf-8"
 
     def test_update_file_data_preserves_long_lines(self):
-        """Test that update_file_data stores long lines as-is without splitting."""
+        """Test that update_file_data stores content as a single string."""
         initial_file_data = create_file_data("initial content")
 
         long_line = "b" * 5000
@@ -817,10 +821,9 @@ class TestFilesystemMiddleware:
 
         updated_file_data = update_file_data(initial_file_data, new_content)
 
-        assert len(updated_file_data["content"]) == 2
-        assert updated_file_data["content"][0] == short_line
-        assert updated_file_data["content"][1] == long_line
-        assert len(updated_file_data["content"][1]) == 5000
+        assert isinstance(updated_file_data["content"], str)
+        assert updated_file_data["content"] == new_content
+        assert updated_file_data["encoding"] == "utf-8"
 
         assert updated_file_data["created_at"] == initial_file_data["created_at"]
 
@@ -1114,10 +1117,12 @@ class TestFilesystemMiddleware:
         assert isinstance(result, Command)
         # Check that the file contains actual text, not stringified dict
         file_content = result.update["files"]["/large_tool_results/test_single"]["content"]
-        file_text = "\n".join(file_content)
+        # v1 format stores content as list[str]
+        assert isinstance(file_content, list)
+        joined = "\n".join(file_content)
         # Should start with the actual text, not with "[{" which would indicate stringified dict
-        assert file_text.startswith("Hello world!")
-        assert not file_text.startswith("[{")
+        assert joined.startswith("Hello world!")
+        assert not joined.startswith("[{")
 
     def test_multiple_text_blocks_joins_text(self):
         """Test that multiple text blocks are joined, not stringified."""
@@ -1134,10 +1139,12 @@ class TestFilesystemMiddleware:
 
         assert isinstance(result, Command)
         file_content = result.update["files"]["/large_tool_results/test_multi"]["content"]
-        file_text = "\n".join(file_content)
-        assert file_text.startswith("First block")
-        assert "Second block" in file_text
-        assert not file_text.startswith("[{")
+        # v1 format stores content as list[str]
+        assert isinstance(file_content, list)
+        joined = "\n".join(file_content)
+        assert joined.startswith("First block")
+        assert "Second block" in joined
+        assert not joined.startswith("[{")
 
     def test_mixed_content_blocks_preserves_non_text(self):
         """Test that mixed content blocks (text + image) evict text but preserve image blocks."""
