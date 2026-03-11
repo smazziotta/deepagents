@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict
 from taskiq import InMemoryBroker
 
 if TYPE_CHECKING:
+    from deepagents.backends.protocol import SandboxBackendProtocol
     from taskiq.task import AsyncTaskiqTask
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,10 @@ class BackgroundHitlEvent:
     """Optional assistant context for the approval UI."""
 
 
+_BACKGROUND_TIMEOUT = 86400
+"""Timeout in seconds for background tasks via remote backends (24h)."""
+
+
 class BackgroundRuntime:
     """TaskIQ-backed runtime for CLI background shell tasks."""
 
@@ -162,6 +167,7 @@ class BackgroundRuntime:
         mode: Literal["inmemory"] = "inmemory",
         poll_interval_seconds: float = 0.1,
         require_hitl_for_shell: bool = True,
+        backend: SandboxBackendProtocol | None = None,
     ) -> None:
         """Initialize runtime internals.
 
@@ -169,6 +175,10 @@ class BackgroundRuntime:
             mode: Runtime mode. Currently only `inmemory` is supported.
             poll_interval_seconds: Poll interval used by UI bridge loops.
             require_hitl_for_shell: Whether shell tasks require approval.
+            backend: Execution backend for running commands.
+
+                When `None`, task submissions fail with a configuration error.
+                Can be set after init via the `backend` property.
 
         Raises:
             ValueError: If `mode` is unsupported.
@@ -183,6 +193,8 @@ class BackgroundRuntime:
 
         self._broker = InMemoryBroker()
         self._started = False
+
+        self._backend = backend
 
         # NOTE: This lock protects dict/deque/set state. The asyncio primitives
         # (_wait_events, _hitl_waiters, _hitl_idle_event) stored here are
@@ -219,6 +231,20 @@ class BackgroundRuntime:
     def poll_interval_seconds(self) -> float:
         """Return the recommended poll interval for app loops."""
         return self._poll_interval_seconds
+
+    @property
+    def backend(self) -> SandboxBackendProtocol | None:
+        """Return the configured execution backend."""
+        return self._backend
+
+    def set_backend(self, backend: SandboxBackendProtocol | None) -> None:
+        """Set the execution backend for running commands.
+
+        Args:
+            backend: Backend to use for command execution, or `None`
+                to clear.
+        """
+        self._backend = backend
 
     async def start(self) -> None:
         """Start the underlying TaskIQ broker."""
@@ -365,6 +391,10 @@ class BackgroundRuntime:
     async def kill_task(self, task_id: str) -> bool:
         """Best-effort kill a background task.
 
+        For local backends, terminates the subprocess group via SIGTERM.
+        For remote sandbox backends, only marks the task as killed — the
+        remote command may continue to completion.
+
         Args:
             task_id: Task ID to kill.
 
@@ -395,6 +425,9 @@ class BackgroundRuntime:
                 message="Task killed before approval",
             )
 
+        # Terminate subprocess if running (local backend path only).
+        # For sandbox backends no process handle is stored, so this
+        # is skipped and kill is best-effort.
         if process is not None and process.returncode is None:
             try:
                 if os.name != "nt":
@@ -644,7 +677,11 @@ class BackgroundRuntime:
                 event.set()
 
     async def _run_shell_task(self, *, task_id: str, command: str) -> _ShellResult:
-        """TaskIQ task body for executing shell commands.
+        """TaskIQ task body for executing commands via the configured backend.
+
+        Local backends use direct async subprocess for process-level kill
+        and no execution timeout. Remote sandbox backends delegate to
+        `backend.aexecute()`.
 
         Returns:
             Result payload containing `exit_code`, `stdout`, and `stderr`.
@@ -685,12 +722,47 @@ class BackgroundRuntime:
                     "stderr": "Killed before command execution",
                 }
 
+        if self._backend is None:
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "No execution backend configured",
+            }
+
+        # Local backends use direct subprocess for process-level kill
+        # and no timeout. Remote backends delegate to aexecute().
+        from deepagents.backends import LocalShellBackend
+
+        if isinstance(self._backend, LocalShellBackend):
+            return await self._execute_local(task_id, command)
+        return await self._execute_via_backend(task_id, command)
+
+    async def _execute_local(
+        self,
+        task_id: str,
+        command: str,
+    ) -> _ShellResult:
+        """Execute via direct async subprocess for local backends.
+
+        Uses `asyncio.create_subprocess_shell` to preserve process handles
+        for kill support and avoid the backend's default execution timeout.
+
+        Returns:
+            Result payload containing `exit_code`, `stdout`, and `stderr`.
+        """
+        # Match the local backend's execution environment.
+        raw_cwd = getattr(self._backend, "cwd", None)
+        cwd = str(raw_cwd) if raw_cwd is not None else None
+        env: dict[str, str] | None = getattr(self._backend, "_env", None)
+
         try:
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=(os.name != "nt"),
+                cwd=cwd,
+                env=env,
             )
         except OSError as exc:
             logger.warning(
@@ -716,6 +788,55 @@ class BackgroundRuntime:
             "exit_code": process.returncode,
             "stdout": (stdout_bytes or b"").decode(errors="replace").strip(),
             "stderr": (stderr_bytes or b"").decode(errors="replace").strip(),
+        }
+
+    async def _execute_via_backend(
+        self,
+        task_id: str,
+        command: str,
+    ) -> _ShellResult:
+        """Execute via `backend.aexecute()` for remote sandbox backends.
+
+        Uses a generous timeout to avoid the backend's default timeout,
+        which is typically tuned for foreground tool calls.
+
+        Returns:
+            Result payload containing `exit_code`, `stdout`, and `stderr`.
+        """
+        backend = self._backend
+        if backend is None:  # Defensive; caller checks
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": "No execution backend configured",
+            }
+
+        try:
+            response = await backend.aexecute(command, timeout=_BACKGROUND_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Backend execution failed for task %s: %s",
+                task_id,
+                exc,
+            )
+            return {
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": f"Execution failed: {exc}",
+            }
+
+        output = response.output
+        if response.truncated:
+            output += "\n[output truncated]"
+
+        # aexecute() returns combined stdout+stderr. Route to the
+        # appropriate field based on exit code so the monitor logic
+        # populates result_text / stderr_text correctly.
+        failed = response.exit_code is not None and response.exit_code != 0
+        return {
+            "exit_code": response.exit_code,
+            "stdout": output if not failed else "",
+            "stderr": output if failed else "",
         }
 
     def _transition_status(
